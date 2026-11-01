@@ -356,6 +356,7 @@ location = "https://example.invalid/bad"
         .lockBeforeSuspend = false,
         .dnd = true,
         .gracePeriodSeconds = 3,
+        .gracePeriodIdleOnly = true,
         .blurredDesktop = true,
         .transitions = {LockscreenTransition::Disc, LockscreenTransition::Zoom},
         .transitionDurationMs = 900.0F,
@@ -729,6 +730,7 @@ location = "https://example.invalid/bad"
       Diagnostics dZero;
       readInto(explicitZero, zero, lockscreenSchema(), "lockscreen", dZero);
       TEST_CHECK(zero.gracePeriodSeconds == 0);
+      TEST_CHECK(!lockscreen.gracePeriodIdleOnly);
     }
     // Clipboard history count accepts large text-heavy histories but still has
     // an explicit config ceiling.

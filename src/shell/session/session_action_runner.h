@@ -26,6 +26,7 @@ public:
   void setPowerConfig(const ShellSessionConfig::ShellSessionPowerConfig& power);
   void invoke(const SessionPanelActionConfig& cfg) const;
   bool lock() const;
+  bool lockForIdle() const;
   bool requestSuspendDetached() const;
   bool requestRebootDetached() const;
   bool requestRebootUefiDetached() const;
