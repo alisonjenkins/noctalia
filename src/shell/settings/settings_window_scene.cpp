@@ -6,7 +6,6 @@
 #include "config/schema/engine.h"
 #include "core/deferred_call.h"
 #include "core/log.h"
-#include "core/process/process.h"
 #include "core/scoped_timer.h"
 #include "core/ui_phase.h"
 #include "dbus/upower/upower_service.h"
@@ -18,6 +17,7 @@
 #include "render/scene/node.h"
 #include "shell/bar/widget_action.h"
 #include "shell/greeter/greeter_appearance_sync.h"
+#include "shell/palette_swatch_preview.h"
 #include "shell/profile/avatar_path.h"
 #include "shell/settings/font_family_catalog.h"
 #include "shell/settings/settings_bar_management.h"
@@ -27,8 +27,13 @@
 #include "shell/settings/settings_sidebar.h"
 #include "shell/settings/settings_window.h"
 #include "shell/tooltip/tooltip_manager.h"
+#include "shell/wayland/background_effect_globals.h"
+#include "shell/wayland/capture_globals.h"
+#include "shell/wayland/clipboard_service.h"
+#include "shell/wayland/shell_globals.h"
 #include "system/battery_warning_monitor.h"
 #include "system/dependency_service.h"
+#include "system/process.h"
 #include "theme/builtin_templates.h"
 #include "theme/community_palettes.h"
 #include "theme/community_templates.h"
@@ -36,12 +41,10 @@
 #include "ui/builders.h"
 #include "ui/controls/select_dropdown_popup.h"
 #include "ui/palette.h"
-#include "ui/palette_swatch_preview.h"
 #include "ui/scroll_into_view.h"
 #include "ui/style.h"
 #include "util/string_utils.h"
 #include "util/sys_utils.h"
-#include "wayland/clipboard_service.h"
 #include "wayland/toplevel_surface.h"
 #include "wayland/wayland_connection.h"
 
@@ -259,6 +262,22 @@ namespace {
         return false;
       }
       stepper->value = *number;
+      return true;
+    }
+    if (auto* length = std::get_if<settings::LengthSetting>(&entry.control)) {
+      if (const auto number = overrideInt(value); number.has_value()) {
+        length->value = LengthSpec::fromPixels(*number);
+        return true;
+      }
+      const auto* text = std::get_if<std::string>(&value);
+      if (text == nullptr) {
+        return false;
+      }
+      const auto percent = parsePercentLength(*text);
+      if (!percent.has_value()) {
+        return false;
+      }
+      length->value = *percent;
       return true;
     }
     if (auto* list = std::get_if<settings::ListSetting>(&entry.control)) {
@@ -552,8 +571,8 @@ namespace {
       }
     }
 
-    [[nodiscard]] bool active() const noexcept { return m_watch.has_value(); }
-    [[nodiscard]] double elapsedMs() const { return m_watch.has_value() ? m_watch->elapsedMs() : 0.0; }
+    bool active() const noexcept { return m_watch.has_value(); }
+    double elapsedMs() const { return m_watch.has_value() ? m_watch->elapsedMs() : 0.0; }
 
   private:
     std::optional<noctalia::profiling::StopWatch> m_watch;
@@ -731,8 +750,8 @@ settings::RegistryEnvironment SettingsWindow::buildRegistryEnvironment() const {
     env.shellAvatarPath = shell::resolvedAvatarPath(m_accounts, m_config->config());
   }
   env.niriBackdropSupported = (m_wayland != nullptr && compositors::isNiri());
-  env.screencopySupported = m_wayland != nullptr && m_wayland->hasScreencopy();
-  env.backgroundEffectBlurSupported = m_wayland != nullptr && m_wayland->hasBackgroundEffectBlur();
+  env.screencopySupported = m_wayland != nullptr && m_wayland->extension<ScreencopyGlobals>().manager() != nullptr;
+  env.backgroundEffectBlurSupported = m_wayland != nullptr && m_wayland->extension<BackgroundEffectGlobals>().hasBlur();
   env.niriOverviewTypeToLaunchSupported = (m_wayland != nullptr && compositors::isNiri());
   env.umbrielOverviewTypeToLaunchSupported = (m_wayland != nullptr && compositors::isUmbriel());
   env.niriOverviewCloseOnLaunchSupported =
@@ -741,7 +760,8 @@ settings::RegistryEnvironment SettingsWindow::buildRegistryEnvironment() const {
       env.umbrielOverviewTypeToLaunchSupported && m_platform != nullptr && m_platform->tracksOverviewState();
   env.ddcutilAvailable = (m_dependencies != nullptr && m_dependencies->hasDdcutil());
   env.systemdUserManaged = process::runningUnderSystemdUserManager();
-  env.gammaControlAvailable = (m_wayland != nullptr && m_wayland->hasGammaControl());
+  env.gammaControlAvailable =
+      m_wayland != nullptr && m_wayland->extension<ShellGlobals>().gammaControlManager() != nullptr;
   env.greeterSyncAvailable =
       m_config != nullptr && greeter::appearanceSyncAvailable(m_config->config().shell.greeterSync);
   const ThemeMode previewMode = m_config != nullptr ? shellThemeMode(m_config->config().theme) : ThemeMode::Dark;
@@ -751,6 +771,7 @@ settings::RegistryEnvironment SettingsWindow::buildRegistryEnvironment() const {
             .value = paletteInfo.name,
             .label = paletteInfo.name,
             .description = {},
+            .group = paletteInfo.base,
             .preview = availablePaletteSwatchPreview(paletteInfo, previewMode),
         }
     );
@@ -761,6 +782,7 @@ settings::RegistryEnvironment SettingsWindow::buildRegistryEnvironment() const {
             .value = p.name,
             .label = p.name,
             .description = {},
+            .group = p.base,
             .preview = availablePaletteSwatchPreview(p, previewMode),
         }
     );
@@ -812,6 +834,8 @@ std::vector<settings::SelectOption> SettingsWindow::availableOutputs() const {
       }
       outputs.push_back(settings::SelectOption{output.connectorName, std::move(label)});
     }
+    // Wayland announces outputs in compositor-internal order; keep the UI stable.
+    std::ranges::sort(outputs, {}, &settings::SelectOption::value);
   }
   return outputs;
 }
@@ -910,6 +934,7 @@ settings::SettingsContentContext SettingsWindow::makeContentContext(
       .showAdvanced = m_showAdvanced,
       .showOverriddenOnly = m_showOverriddenOnly,
       .batteryDeviceOptions = batteryDeviceOptions(),
+      .availableOutputs = availableOutputs(),
       .editingWidgetName = m_editingWidgetName,
       .editingCapsuleGroupId = m_editingCapsuleGroupId,
       .selectedLaneWidgets = m_selectedLaneWidgets,
@@ -918,7 +943,7 @@ settings::SettingsContentContext SettingsWindow::makeContentContext(
       .renamingWidgetName = m_renamingWidgetName,
       .pendingGestureKey = m_pendingGestureKey,
       .pendingGestureVerb = m_pendingGestureVerb,
-      .actionsExpandedFor = m_actionsExpandedFor,
+      .expandedWidgetGroups = m_expandedWidgetGroups,
       .expandedGroupsByPage = m_expandedSettingGroups,
       .pageTitleRow = m_pageTitleRow,
       .groupJumpRow = m_groupJumpRow,
@@ -1151,6 +1176,7 @@ void SettingsWindow::rebuildSettingsContent() {
                   markPluginListDirty();
                   requestSceneRebuild();
                 },
+            .openBrowserUrl = [this](const std::string& url) { openBrowserUrl(url); },
             .autoUpdateMode = cfg.plugins.autoUpdate,
             .setAutoUpdate =
                 [this](PluginAutoUpdateMode mode) {
@@ -1228,7 +1254,8 @@ std::unique_ptr<Flex> SettingsWindow::buildHeaderRow(float scale) {
           .minWidth = Style::controlHeightSm * scale,
           .minHeight = Style::controlHeightSm * scale,
           .padding = Style::spaceXs * scale,
-          .radius = Style::scaledRadiusMd(scale),
+          .styleRadius = Style::radiusMd,
+          .styleRadiusScale = scale,
           .onClick = [this] { openActionsMenu(); },
           .configure = [](Button& button) { button.setTabStop(false); },
       })
@@ -1242,7 +1269,8 @@ std::unique_ptr<Flex> SettingsWindow::buildHeaderRow(float scale) {
             .minWidth = Style::controlHeightSm * scale,
             .minHeight = Style::controlHeightSm * scale,
             .padding = Style::spaceXs * scale,
-            .radius = Style::scaledRadiusMd(scale),
+            .styleRadius = Style::radiusMd,
+            .styleRadiusScale = scale,
             .onClick = [this] { close(); },
             .configure = [](Button& button) { button.setTabStop(false); },
         })
@@ -1317,10 +1345,11 @@ std::unique_ptr<Flex> SettingsWindow::buildFilterRow(
             .scale = scale,
             .onChange = [this, requestRebuild](bool value) {
               m_forceEnTranslation = value;
-              if (value)
+              if (value) {
                 i18n::Service::instance().setLanguage("en");
-              else if (m_config != nullptr)
+              } else if (m_config != nullptr) {
                 i18n::Service::instance().setLanguage(m_config->config().shell.lang);
+              }
               requestRebuild();
             },
         })
@@ -1390,7 +1419,8 @@ std::unique_ptr<Flex> SettingsWindow::buildFilterRow(
             .minHeight = Style::controlHeightSm * scale,
             .paddingV = Style::spaceXs * scale,
             .paddingH = Style::spaceSm * scale,
-            .radius = Style::scaledRadiusMd(scale),
+            .styleRadius = Style::radiusMd,
+            .styleRadiusScale = scale,
             .onClick = [this, resetPageScope, resetPagePaths = std::move(resetPagePaths), clearOverrides,
                         pendingReset] mutable {
               if (!pendingReset) {
@@ -2154,7 +2184,7 @@ void SettingsWindow::rebuildFilterRow(float scale) {
   }
 
   const auto index = static_cast<std::size_t>(std::distance(children.begin(), it));
-  (void)m_mainContainer->removeChild(m_filterRow);
+  m_mainContainer->removeChild(m_filterRow);
   const std::string resetPageScope = pageScopeKey(m_selectedSection, m_selectedBarName, m_selectedMonitorOverride);
   m_filterRow = m_mainContainer->insertChildAt(
       index, centeredRow(buildFilterRow(scale, resetPageScope, currentPageResetPaths()))
@@ -2234,6 +2264,7 @@ void SettingsWindow::buildScene(std::uint32_t width, std::uint32_t height) {
   if (m_surface != nullptr && m_renderContext != nullptr && m_wayland != nullptr) {
     m_selectPopup = std::make_unique<SelectDropdownPopup>(*m_wayland, *m_renderContext);
     m_selectPopup->setShadowConfig(cfg.shell.shadow);
+    m_selectPopup->setTextScale(m_textScale);
     m_selectPopup->setParent(m_surface->xdgSurface(), m_surface->wlSurface(), m_output);
     m_sceneRoot->setPopupContext(m_selectPopup.get());
   }

@@ -64,7 +64,7 @@ namespace {
 
   // min_size hints are orientation-aware: portrait outputs constrain width, so the hint
   // follows the same 66% short-edge budget as the default open size instead of 1020.
-  [[nodiscard]] std::pair<float, float> settingsWindowMinSize(float outputW, float outputH, float scale) {
+  std::pair<float, float> settingsWindowMinSize(float outputW, float outputH, float scale) {
     float minW = kWindowMinWidth * scale;
     float minH = kWindowMinHeight * scale;
     if (outputW <= 0.0F || outputH <= 0.0F) {
@@ -106,7 +106,7 @@ namespace {
     platform.activateToplevelForAppId(kSettingsAppId);
   }
 
-  [[nodiscard]] bool isSettingsSearchTypingKey(const KeyboardEvent& event) {
+  bool isSettingsSearchTypingKey(const KeyboardEvent& event) {
     if (!event.pressed || event.preedit) {
       return false;
     }
@@ -154,8 +154,8 @@ namespace {
       }
     }
 
-    [[nodiscard]] bool active() const noexcept { return m_watch.has_value(); }
-    [[nodiscard]] double elapsedMs() const { return m_watch.has_value() ? m_watch->elapsedMs() : 0.0; }
+    bool active() const noexcept { return m_watch.has_value(); }
+    double elapsedMs() const { return m_watch.has_value() ? m_watch->elapsedMs() : 0.0; }
 
   private:
     std::optional<noctalia::profiling::StopWatch> m_watch;
@@ -288,13 +288,15 @@ bool SettingsWindow::headerDragRegionContains(float sceneX, float sceneY) const 
   return sceneX >= dragLeft && sceneX < dragRight && sceneY >= dragTop && sceneY < dragBottom;
 }
 
-void SettingsWindow::openBrowserUrl(const std::string& url) {
+// By value: the token request dispatches Wayland events, which can destroy the button owning the caller's string.
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+void SettingsWindow::openBrowserUrl(std::string url) {
   if (m_platform == nullptr || m_surface == nullptr) {
     return;
   }
 
   const auto token = m_platform->requestActivationToken(m_surface->wlSurface());
-  (void)net::openInBrowser(url, token);
+  net::openInBrowser(url, token);
 }
 
 bool SettingsWindow::ownsKeyboardSurface(wl_surface* surface) const noexcept {
@@ -330,7 +332,6 @@ std::optional<LayerPopupParentContext> SettingsWindow::topmostPopupParentContext
     }
     return LayerPopupParentContext{
         .surface = wlSurface,
-        .layerSurface = nullptr,
         .xdgSurface = xdgSurface,
         .output = output,
         .width = width,
@@ -391,7 +392,6 @@ std::optional<LayerPopupParentContext> SettingsWindow::popupParentContextForSurf
     }
     return LayerPopupParentContext{
         .surface = wlSurface,
-        .layerSurface = nullptr,
         .xdgSurface = xdgSurface,
         .output = output,
         .width = width,
@@ -462,6 +462,7 @@ void SettingsWindow::open(std::string context) {
 
   m_surface = std::make_unique<ToplevelSurface>(*m_wayland);
   m_surface->setRenderContext(m_renderContext);
+  m_surface->renderTarget().setTextScale(m_textScale);
   m_surface->setAnimationManager(&m_animations);
 
   m_surface->setClosedCallback([this] { destroyWindow(); });
@@ -1267,6 +1268,28 @@ void SettingsWindow::onFontChanged() {
     if (m_editorSheetModal != nullptr && m_editorSheetModal->isOpen()) {
       m_editorSheetModal->requestLayout();
     }
+    requestSceneRebuild();
+  }
+}
+
+void SettingsWindow::setTextScale(float scale) {
+  if (m_textScale == scale) {
+    return;
+  }
+  m_textScale = scale;
+  if (m_surface != nullptr) {
+    m_surface->renderTarget().setTextScale(m_textScale);
+  }
+  if (m_selectPopup != nullptr) {
+    m_selectPopup->setTextScale(m_textScale);
+  }
+  if (m_widgetAddPopup != nullptr) {
+    m_widgetAddPopup->setTextScale(m_textScale);
+  }
+  if (m_searchPickerPopup != nullptr) {
+    m_searchPickerPopup->setTextScale(m_textScale);
+  }
+  if (isOpen()) {
     requestSceneRebuild();
   }
 }

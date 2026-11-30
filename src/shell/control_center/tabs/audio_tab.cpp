@@ -9,6 +9,7 @@
 #include "render/core/renderer.h"
 #include "render/scene/input_area.h"
 #include "render/scene/node.h"
+#include "shell/app_icon_colorization_settings.h"
 #include "shell/control_center/tab.h"
 #include "shell/panel/panel_manager.h"
 #include "system/desktop_entry.h"
@@ -17,6 +18,7 @@
 #include "ui/builders.h"
 #include "ui/controls/context_menu.h"
 #include "ui/controls/context_menu_popup.h"
+#include "ui/controls/image.h"
 #include "ui/palette.h"
 #include "util/string_utils.h"
 
@@ -46,7 +48,7 @@ namespace {
 
   // Application icons for AudioTab rows. Must stay function-local: at TU scope
   // its icon-theme walk runs before main(), on every CLI invocation.
-  [[nodiscard]] IconResolver& audioTabIconResolver() {
+  IconResolver& audioTabIconResolver() {
     static IconResolver resolver;
     return resolver;
   }
@@ -237,7 +239,7 @@ namespace {
     return value;
   }
 
-  [[nodiscard]] bool isBlankSearchKey(std::string_view s) { return StringUtils::isBlank(s); }
+  bool isBlankSearchKey(std::string_view s) { return StringUtils::isBlank(s); }
 
   bool isDesktopTokenDelimiter(unsigned char c) { return c == '-' || c == '_' || c == '.' || std::isspace(c) != 0; }
 
@@ -731,7 +733,7 @@ namespace {
 
   // Hide devices whose active route is unavailable (e.g. an HDMI port with nothing plugged in), but
   // always keep the current default so the active selection is never hidden.
-  [[nodiscard]] std::vector<AudioNode> availableDevices(std::span<const AudioNode> devices, std::uint32_t defaultId) {
+  std::vector<AudioNode> availableDevices(std::span<const AudioNode> devices, std::uint32_t defaultId) {
     std::vector<AudioNode> out;
     out.reserve(devices.size());
     for (const auto& device : devices) {
@@ -863,7 +865,7 @@ namespace {
       setGap(Style::spaceSm * scale);
       setPadding(Style::spaceSm * scale, Style::spaceMd * scale);
       setMinHeight(Style::controlHeightLg * scale);
-      setRadius(Style::scaledRadiusMd(scale));
+      setStyleRadius(Style::radiusMd, scale);
       setFill(colorSpecFromRole(ColorRole::Surface));
       clearBorder();
 
@@ -962,8 +964,8 @@ namespace {
       }
     }
 
-    [[nodiscard]] bool hovered() const noexcept { return m_inputArea != nullptr && m_inputArea->hovered(); }
-    [[nodiscard]] bool pressed() const noexcept { return m_inputArea != nullptr && m_inputArea->pressed(); }
+    bool hovered() const noexcept { return m_inputArea != nullptr && m_inputArea->hovered(); }
+    bool pressed() const noexcept { return m_inputArea != nullptr && m_inputArea->pressed(); }
 
     std::function<void()> m_onSelect;
     RadioButton* m_radio = nullptr;
@@ -975,6 +977,8 @@ namespace {
 
   class ProgramVolumeRow : public Flex {
   public:
+    void setIconColorization(std::optional<ColorSpec> tint) { m_icon->setAppIconColorization(tint); }
+
     ProgramVolumeRow(
         PipeWireService* audio, std::uint32_t id, float sliderMax, float scale,
         std::function<void(float)> onQueueVolume, std::function<void()> onCommitVolume
@@ -987,7 +991,7 @@ namespace {
       setGap(Style::spaceMd * scale);
       setPadding(Style::spaceSm * scale, Style::spaceMd * scale);
       setMinHeight((Style::controlHeightLg + Style::spaceSm) * scale);
-      setRadius(Style::scaledRadiusMd(scale));
+      setStyleRadius(Style::radiusMd, scale);
       setFill(colorSpecFromRole(ColorRole::Surface));
       clearBorder();
 
@@ -1007,10 +1011,21 @@ namespace {
               ui::image({
                   .out = &m_icon,
                   .fit = ImageFit::Contain,
-                  .radius = Style::scaledRadiusMd(scale),
+                  .styleRadius = Style::radiusMd,
+                  .styleRadiusScale = scale,
                   .width = m_iconSize,
                   .height = m_iconSize,
                   .visible = false,
+                  .configure =
+                      [this](Image& image) {
+                        image.setAsyncReadyCallback([this] {
+                          if (m_icon->loadState() == ImageLoadState::Failed) {
+                            m_icon->setVisible(false);
+                            m_lastIconPath.clear();
+                          }
+                          PanelManager::instance().requestLayout();
+                        });
+                      },
               }),
               ui::column(
                   {
@@ -1104,7 +1119,8 @@ namespace {
               .minWidth = Style::controlHeightSm * scale,
               .minHeight = Style::controlHeightSm * scale,
               .padding = Style::spaceXs * scale,
-              .radius = Style::scaledRadiusMd(scale),
+              .styleRadius = Style::radiusMd,
+              .styleRadiusScale = scale,
               .onClick = [this] {
                 if (m_onRoutingMenuRequested) {
                   m_onRoutingMenuRequested(m_routingButton);
@@ -1122,7 +1138,8 @@ namespace {
               .minWidth = Style::controlHeightSm * scale,
               .minHeight = Style::controlHeightSm * scale,
               .padding = Style::spaceXs * scale,
-              .radius = Style::scaledRadiusMd(scale),
+              .styleRadius = Style::radiusMd,
+              .styleRadiusScale = scale,
               .onClick = [this] {
                 if (m_audio == nullptr) {
                   return;
@@ -1142,25 +1159,22 @@ namespace {
         // Load icons lazily during layout.
         const bool iconIdentityChanged = m_lastLoadedIconIdentity != m_iconIdentityKey;
         if (iconIdentityChanged && !m_iconIdentityKey.empty() && !m_iconCandidates.empty()) {
-          bool loaded = false;
+          bool shown = false;
           const int targetPx = static_cast<int>(std::round(m_iconSize));
           for (const std::string& candidate : m_iconCandidates) {
             const auto& resolved = audioTabIconResolver().resolve(candidate, targetPx);
             if (!resolved.empty()) {
-              if (!m_lastIconPath.empty() && resolved == m_lastIconPath) {
-                loaded = true;
-                break;
-              }
-              loaded = m_icon->setSourceFile(renderer, resolved, targetPx, true);
-              if (loaded) {
+              if (resolved != m_lastIconPath) {
+                m_icon->setSourceFile(renderer, resolved, {.targetSize = targetPx, .mipmap = true});
                 m_lastIconPath = resolved;
-                m_icon->setVisible(true);
               }
+              // Shown while loading so the slot does not pop in; the ready callback hides it if the decode fails.
+              shown = m_icon->loadState() != ImageLoadState::Failed;
               break;
             }
           }
-          if (!loaded) {
-            m_icon->setVisible(false);
+          m_icon->setVisible(shown);
+          if (!shown) {
             m_lastIconPath.clear();
           }
           m_lastLoadedIconIdentity = m_iconIdentityKey;
@@ -1355,8 +1369,8 @@ namespace {
       }
     }
 
-    [[nodiscard]] std::uint32_t id() const noexcept { return m_id; }
-    [[nodiscard]] bool dragging() const noexcept { return m_slider != nullptr && m_slider->dragging(); }
+    std::uint32_t id() const noexcept { return m_id; }
+    bool dragging() const noexcept { return m_slider != nullptr && m_slider->dragging(); }
 
   private:
     PipeWireService* m_audio = nullptr;
@@ -1413,7 +1427,7 @@ namespace {
                 .padding = Style::spaceMd * scale,
                 .configure =
                     [scale](Flex& card) {
-                      card.setRadius(Style::scaledRadiusMd(scale));
+                      card.setStyleRadius(Style::radiusMd, scale);
                       card.setFill(colorSpecFromRole(ColorRole::Surface));
                       card.clearBorder();
                     },
@@ -1462,7 +1476,10 @@ AudioTab::AudioTab(
     WaylandConnection* wayland, RenderContext* renderContext
 )
     : m_audio(audio), m_easyEffects(easyEffects), m_mpris(mpris), m_config(config), m_wayland(wayland),
-      m_renderContext(renderContext) {}
+      m_renderContext(renderContext) {
+  m_appIconColorizeConn =
+      shellAppIconColorizationChanged().connect([] { PanelManager::instance().requestUpdateOnly(); });
+}
 
 AudioTab::~AudioTab() = default;
 
@@ -1539,7 +1556,7 @@ void AudioTab::openDeviceMenu(DeviceVolumeCardState& card, const DeviceMenuModel
               },
           .parent =
               PopupSurfaceParent{
-                  .layerSurface = parentCtx->layerSurface,
+                  .attach = parentCtx->attach,
                   .output = parentCtx->output,
               },
           .pointerParentSurface = parentCtx->surface,
@@ -1627,7 +1644,7 @@ void AudioTab::openProgramRoutingMenu(Node* anchor, std::uint32_t programStreamI
               },
           .parent =
               PopupSurfaceParent{
-                  .layerSurface = parentCtx->layerSurface,
+                  .attach = parentCtx->attach,
                   .output = parentCtx->output,
               },
           .pointerParentSurface = parentCtx->surface,
@@ -1714,7 +1731,8 @@ std::unique_ptr<Flex> AudioTab::createDeviceVolumeCard(DeviceVolumeCardSpec card
               .minWidth = Style::controlHeightSm * scale,
               .minHeight = Style::controlHeightSm * scale,
               .padding = Style::spaceXs * scale,
-              .radius = Style::scaledRadiusMd(scale),
+              .styleRadius = Style::radiusMd,
+              .styleRadiusScale = scale,
               .onClick =
                   [this, state = &card.state, menu = card.deviceMenu] {
                     const bool wasOpen = m_deviceMenuPopup != nullptr && m_deviceMenuPopup->isOpen();
@@ -1783,7 +1801,8 @@ std::unique_ptr<Flex> AudioTab::createDeviceVolumeCard(DeviceVolumeCardSpec card
                   .minWidth = Style::controlHeightSm * scale,
                   .minHeight = Style::controlHeightSm * scale,
                   .padding = Style::spaceXs * scale,
-                  .radius = Style::scaledRadiusMd(scale),
+                  .styleRadius = Style::radiusMd,
+                  .styleRadiusScale = scale,
                   .onClick =
                       [this, toggleMute = card.toggleMute] {
                         if (m_audio == nullptr || !toggleMute) {
@@ -2292,11 +2311,15 @@ void AudioTab::syncProgramVolumeRows() {
     outputsById.emplace(s.id, &s);
   }
 
+  const auto tint = m_config != nullptr
+      ? effectiveShellAppIconColorizationTint(m_config->config().shell, m_config->config().audio.colorizeIcons)
+      : std::nullopt;
   for (Flex* node : m_programRows) {
     auto* row = static_cast<ProgramVolumeRow*>(node);
     if (row == nullptr) {
       continue;
     }
+    row->setIconColorization(tint);
     const auto it = outputsById.find(row->id());
     if (it == outputsById.end()) {
       continue;
